@@ -48,7 +48,12 @@ Object.getOwnPropertyNames(proto)
          */
         if (name === 'freeze') {
           results =
-            results?.type === 'persist' ? {action: results.action} : undefined;
+            results?.type === 'persist'
+              ? {
+                  action: results.action,
+                  lastInsertRowid: results.lastInsertRowid,
+                }
+              : undefined;
         }
 
         resp.events.send(`cryo.${name}.${msg.id}.finished`, results);
