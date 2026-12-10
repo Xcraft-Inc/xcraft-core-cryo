@@ -254,5 +254,93 @@ describe('xcraft.cryo.soulSweeper (unit)', function () {
         1
       );
     });
+
+    it('sweepByCount removes a leading update once the threshold exists', function () {
+      const db = createDB();
+      insert(db, [
+        {goblin: 'a', type: 'update', commitId: null, timestamp: '2025-01-01'},
+        {goblin: 'a', type: 'persist', commitId: 'c1', timestamp: '2025-01-02'},
+        {goblin: 'a', type: 'persist', commitId: 'c2', timestamp: '2025-01-03'},
+      ]);
+      const sweeper = new SoulSweeper(db, 'test');
+
+      /* count=3: no threshold, the leading update stays */
+      expect(sweeper.sweepByCount(3, false)).to.equal(0);
+      /* count=2: threshold = c1 (rowid 2), the update (rowid 1) is removed */
+      expect(sweeper.sweepByCount(2, false)).to.equal(1);
+    });
+  });
+
+  describe('sweepForDays', function () {
+    const daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString();
+
+    /* rowid: 1  2  3  4  5  6  7  8  9
+     * type:  P  u  P  u  P  P  u  P  P
+     * age:   60 59 50 49 40 20 19 10 1  (days)
+     */
+    function seed(db) {
+      insert(db, [
+        {goblin: 'a', type: 'persist', commitId: 'c1', timestamp: daysAgo(60)},
+        {goblin: 'a', type: 'update', commitId: null, timestamp: daysAgo(59)},
+        {goblin: 'a', type: 'persist', commitId: 'c2', timestamp: daysAgo(50)},
+        {goblin: 'a', type: 'update', commitId: null, timestamp: daysAgo(49)},
+        {goblin: 'a', type: 'persist', commitId: 'c3', timestamp: daysAgo(40)},
+        {goblin: 'a', type: 'persist', commitId: 'c4', timestamp: daysAgo(20)},
+        {goblin: 'a', type: 'update', commitId: null, timestamp: daysAgo(19)},
+        {goblin: 'a', type: 'persist', commitId: 'c5', timestamp: daysAgo(10)},
+        {goblin: 'a', type: 'persist', commitId: 'c6', timestamp: daysAgo(1)},
+      ]);
+    }
+
+    const rowids = (db) =>
+      db
+        .prepare(`SELECT rowid FROM actions ORDER BY rowid`)
+        .all()
+        .map((r) => r.rowid);
+
+    it('keeps only 1 persist older than N days (max is not reached)', function () {
+      const db = createDB();
+      seed(db);
+      const sweeper = new SoulSweeper(db, 'test');
+
+      expect(sweeper.sweepForDays(30, 10, false)).to.equal(3);
+      /* c1, its update and c2 are gone; c3 (the latest older one) is kept
+       * together with the update that leads to it */
+      expect(rowids(db)).to.deep.equal([4, 5, 6, 7, 8, 9]);
+    });
+
+    it('max is a ceiling that wins over the N days window', function () {
+      const db = createDB();
+      seed(db);
+      const sweeper = new SoulSweeper(db, 'test');
+
+      /* c4 is only 20 days old but it is the 3rd latest persist → removed */
+      expect(sweeper.sweepForDays(30, 2, false)).to.equal(7);
+      expect(rowids(db)).to.deep.equal([8, 9]);
+    });
+
+    it('dryrun deletes nothing', function () {
+      const db = createDB();
+      seed(db);
+      const sweeper = new SoulSweeper(db, 'test');
+
+      expect(sweeper.sweepForDays(30, 10, true)).to.equal(3);
+      expect(rowids(db)).to.have.lengthOf(9);
+    });
+
+    it('dryrun is an upper bound of the real run (double counting)', function () {
+      const dbDry = createDB();
+      seed(dbDry);
+      const dbReal = createDB();
+      seed(dbReal);
+
+      const dry = new SoulSweeper(dbDry, 'test').sweepForDays(30, 2, true);
+      const real = new SoulSweeper(dbReal, 'test').sweepForDays(30, 2, false);
+
+      /* dry: count=7 + datetime=3 on the untouched base; real: 7 + 0 */
+      expect(dry).to.equal(10);
+      expect(real).to.equal(7);
+      expect(dry).to.be.gte(real);
+    });
   });
 });
