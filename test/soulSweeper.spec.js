@@ -319,4 +319,30 @@ describe('xcraft.cryo.soulSweeper (unit)', function () {
       expect(rowids(db)).to.deep.equal([8, 9]);
     });
   });
+
+  it('excluded goblins are never swept', function () {
+    const chkp = 'testCryoCheckpoint-testCryoCheckpoint@main';
+    const db = createDB();
+    insert(db, [
+      {goblin: 'a', type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
+      {goblin: 'a', type: 'persist', commitId: 'c2', timestamp: '2025-01-02'},
+      {goblin: 'a', type: 'persist', commitId: 'c3', timestamp: '2025-01-03'},
+      {goblin: chkp, type: 'update', commitId: null, timestamp: '2025-01-01'},
+      {goblin: chkp, type: 'persist', commitId: 'c4', timestamp: '2025-01-02'},
+      {goblin: chkp, type: 'persist', commitId: 'c5', timestamp: '2025-01-03'},
+      {goblin: chkp, type: 'persist', commitId: 'c6', timestamp: '2025-01-04'},
+    ]);
+
+    const sweeper = new SoulSweeper(db, 'test', true);
+
+    /* dry-run: only goblin 'a' is counted (1 row) */
+    expect(sweeper.sweepByCount(2, true)).to.equal(1);
+    expect(sweeper.sweepByCount(2, false)).to.equal(1);
+    expect(sweeper.sweepByDatetime('2030-01-01', false)).to.equal(1);
+
+    const count = (g) =>
+      db.prepare(`SELECT COUNT(*) AS n FROM actions WHERE goblin = ?`).get(g).n;
+    expect(count(chkp)).to.equal(4); /* intact */
+    expect(count('a')).to.equal(1);
+  });
 });
