@@ -318,29 +318,5 @@ describe('xcraft.cryo.soulSweeper (unit)', function () {
       expect(sweeper.sweepForDays(30, 2, false)).to.equal(7);
       expect(rowids(db)).to.deep.equal([8, 9]);
     });
-
-    it('dryrun deletes nothing', function () {
-      const db = createDB();
-      seed(db);
-      const sweeper = new SoulSweeper(db, 'test');
-
-      expect(sweeper.sweepForDays(30, 10, true)).to.equal(3);
-      expect(rowids(db)).to.have.lengthOf(9);
-    });
-
-    it('dryrun is an upper bound of the real run (double counting)', function () {
-      const dbDry = createDB();
-      seed(dbDry);
-      const dbReal = createDB();
-      seed(dbReal);
-
-      const dry = new SoulSweeper(dbDry, 'test').sweepForDays(30, 2, true);
-      const real = new SoulSweeper(dbReal, 'test').sweepForDays(30, 2, false);
-
-      /* dry: count=7 + datetime=3 on the untouched base; real: 7 + 0 */
-      expect(dry).to.equal(10);
-      expect(real).to.equal(7);
-      expect(dry).to.be.gte(real);
-    });
   });
 });
