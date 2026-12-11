@@ -113,6 +113,8 @@ describe.skip('xcraft.cryo.soulSweeper', function () {
 });
 
 describe('xcraft.cryo.soulSweeper (unit)', function () {
+  const chkp = 'testCryoCheckpoint-testCryoCheckpoint@main';
+
   function createDB() {
     const sqlite = new SQLite(dbLocation);
     sqlite.open(
@@ -321,7 +323,6 @@ describe('xcraft.cryo.soulSweeper (unit)', function () {
   });
 
   it('excluded goblins are never swept', function () {
-    const chkp = 'testCryoCheckpoint-testCryoCheckpoint@main';
     const db = createDB();
     insert(db, [
       {goblin: 'a', type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
@@ -344,5 +345,88 @@ describe('xcraft.cryo.soulSweeper (unit)', function () {
       db.prepare(`SELECT COUNT(*) AS n FROM actions WHERE goblin = ?`).get(g).n;
     expect(count(chkp)).to.equal(4); /* intact */
     expect(count('a')).to.equal(1);
+  });
+
+  describe('sweepCheckpoints', function () {
+    const makeSweeper = (db) => new SoulSweeper(db, 'test');
+
+    const rowids = (db, goblin) =>
+      db
+        .prepare(`SELECT rowid FROM actions WHERE goblin = ? ORDER BY rowid`)
+        .all(goblin)
+        .map((r) => r.rowid);
+
+    it('keeps the N latest persists even if updates are more recent', function () {
+      const db = createDB();
+      /* prettier-ignore */
+      insert(db, [
+        {goblin: chkp, type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
+        {goblin: chkp, type: 'update', commitId: 'u1', timestamp: '2025-01-02'},
+        {goblin: chkp, type: 'persist', commitId: 'c2', timestamp: '2025-01-02'},
+        {goblin: chkp, type: 'persist', commitId: 'c3', timestamp: '2025-01-03'},
+        {goblin: chkp, type: 'update', commitId: null, timestamp: '2025-01-04'},
+        {goblin: chkp, type: 'update', commitId: null, timestamp: '2025-01-05'},
+        {goblin: 'other', type: 'update', commitId: null, timestamp: '2025-01-01'},
+      ]);
+
+      /* c1 (beyond the 2 latest persists) + u1 + 2 trailing updates = 4 rows */
+      expect(makeSweeper(db).sweepCheckpoints(2, false)).to.equal(4);
+      expect(rowids(db, chkp)).to.deep.equal([3, 4]); /* c2, c3 */
+      expect(rowids(db, 'other')).to.deep.equal([7]); /* untouched */
+    });
+
+    it('removes only non-persist actions when persists <= limit', function () {
+      const db = createDB();
+      /* prettier-ignore */
+      insert(db, [
+        {goblin: chkp, type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
+        {goblin: chkp, type: 'update', commitId: null, timestamp: '2025-01-02'},
+        {goblin: chkp, type: 'persist', commitId: 'c2', timestamp: '2025-01-03'},
+      ]);
+
+      expect(makeSweeper(db).sweepCheckpoints(5, false)).to.equal(1);
+      expect(rowids(db, chkp)).to.deep.equal([1, 3]);
+    });
+
+    it('dry-run counts but deletes nothing', function () {
+      const db = createDB();
+      /* prettier-ignore */
+      insert(db, [
+        {goblin: chkp, type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
+        {goblin: chkp, type: 'persist', commitId: 'c2', timestamp: '2025-01-02'},
+        {goblin: chkp, type: 'update', commitId: null, timestamp: '2025-01-03'},
+      ]);
+
+      expect(makeSweeper(db).sweepCheckpoints(1, true)).to.equal(2);
+      expect(rowids(db, chkp)).to.have.lengthOf(3);
+    });
+
+    it('returns 0 on an empty table and is idempotent', function () {
+      const db = createDB();
+      const sweeper = makeSweeper(db);
+      expect(sweeper.sweepCheckpoints(3, false)).to.equal(0);
+
+      /* prettier-ignore */
+      insert(db, [
+        {goblin: chkp, type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
+        {goblin: chkp, type: 'update', commitId: null, timestamp: '2025-01-02'},
+      ]);
+      expect(sweeper.sweepCheckpoints(3, false)).to.equal(1);
+      expect(sweeper.sweepCheckpoints(3, false)).to.equal(0);
+    });
+
+    it('throws for an invalid limit (and deletes nothing)', function () {
+      const db = createDB();
+      /* prettier-ignore */
+      insert(db, [
+        {goblin: chkp, type: 'persist', commitId: 'c1', timestamp: '2025-01-01'},
+      ]);
+      const sweeper = makeSweeper(db);
+
+      for (const bad of [0, -1, 2.5, NaN, undefined]) {
+        expect(() => sweeper.sweepCheckpoints(bad, false)).to.throw();
+      }
+      expect(rowids(db, chkp)).to.have.lengthOf(1);
+    });
   });
 });
