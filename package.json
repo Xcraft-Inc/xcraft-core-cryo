@@ -28,7 +28,7 @@
     "safe-stable-stringify": "^2.5.0",
     "xcraft-core-book": "^1.13.0",
     "xcraft-core-fs": "^2.0.0",
-    "xcraft-core-utils": "^4.0.0"
+    "xcraft-core-utils": "^4.23.0"
   },
   "peerDependencies": {
     "@google-cloud/pubsub": "^2.18.1"
