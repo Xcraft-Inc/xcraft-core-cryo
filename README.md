@@ -2,7 +2,9 @@
 
 ## Aperçu
 
-Le module `xcraft-core-cryo` est la couche de persistance de l'écosystème Xcraft, basée sur SQLite. Il implémente un système d'_event sourcing_ (« action store ») : les actions des acteurs Goblin et Elf sont gelées (`freeze`) dans une base SQLite, puis dégelées (`thaw`) pour reconstruire leur état. Il offre également des fonctionnalités avancées : recherche plein texte (FTS5), recherche vectorielle (extension `sqlite-vector`, distance cosinus), synchronisation distribuée par `commitId`, bootstrap depuis un flux distant, nettoyage des données obsolètes (`SoulSweeper`) et publication optionnelle des actions vers Google Cloud Pub/Sub.
+`xcraft-core-cryo` est la couche de persistance de l'écosystème Xcraft, basée sur SQLite. Il implémente un magasin d'actions (_event sourcing_) : les actions des acteurs Goblin et Elf sont gelées (`freeze`) dans une base, puis dégelées (`thaw`) pour reconstruire leur état.
+
+Il fournit aussi la recherche plein texte (FTS5), la recherche vectorielle (`sqlite-vector`), la synchronisation par `commitId`, le bootstrap depuis un flux distant, le nettoyage de l'historique et une publication optionnelle vers Google Cloud Pub/Sub.
 
 ## Sommaire
 
@@ -16,109 +18,149 @@ Le module `xcraft-core-cryo` est la couche de persistance de l'écosystème Xcra
 
 ## Structure du module
 
-- **`cryo.js`** (racine) : point d'entrée qui expose les commandes sur le bus Xcraft (`xcraftCommands`) et charge les endpoints configurés.
-- **`lib/cryo.js`** : classe principale `Cryo`, qui hérite de `SQLite` ([xcraft-core-book]).
-- **`lib/index.js`** : instance singleton de `Cryo`, configurée via [xcraft-core-etc].
-- **`lib/soulSweeper.js`** : nettoyage et optimisation des bases.
-- **`lib/streamSQL.js`** : streams `ReadableSQL` et `WritableSQL` pour lire/écrire des lignes SQLite par lots.
-- **`lib/streamPort.js`** : streams `MessagePortReadable` et `MessagePortWritable` pour le transfert de données entre threads, avec contre-pression et _watchdog_.
-- **`lib/sqlite-vector/loader.js`** : chargement et initialisation de l'extension vectorielle.
-- **`lib/endpoints/googleQueue.js`** : endpoint optionnel vers Google Cloud Pub/Sub.
-- **`lib/workers/insert.js`** : worker Piscina d'écriture (peuplement FTS/VEC, embeddings, bootstrap).
-- **`lib/workers/retrieve.js`** : worker Piscina de lecture streamée des actions `persist`.
+- **`cryo.js`** : expose les commandes `cryo.*` sur le bus et charge les endpoints.
+- **`cryoCheckpoints.js`** : expose l'acteur Elf singleton `CryoCheckpoints`.
+- **`lib/cryo.js`** : classe `Cryo`, qui hérite de `SQLite` ([xcraft-core-book]).
+- **`lib/index.js`** : instance unique de `Cryo`.
+- **`lib/cryoCheckpoint.js`** : fabrique un acteur `CryoCheckpoint` par base.
+- **`lib/cryoCheckpoints.js`** : logique de l'acteur `CryoCheckpoints`.
+- **`lib/soulSweeper.js`** : nettoyage des actions.
+- **`lib/streamSQL.js`** et **`lib/streamPort.js`** : streams SQLite et inter-threads.
+- **`lib/sqlite-vector/loader.js`** : extension vectorielle.
+- **`lib/endpoints/googleQueue.js`** : endpoint Google Pub/Sub.
+- **`lib/workers/`** : workers Piscina d'écriture (`insert.js`) et de lecture (`retrieve.js`).
 
 ## Fonctionnement global
 
-Cryo n'est pas un acteur : c'est un service exposé sous forme de commandes sur le bus Xcraft. Chaque méthode publique de la classe `Cryo` devient une commande `cryo.<méthode>`.
+Le cœur de Cryo est un service, et non un acteur : les méthodes publiques de la classe `Cryo` deviennent des commandes `cryo.<méthode>`. Seuls les points de contrôle (_checkpoints_) sont des acteurs.
 
-### Principe d'event sourcing
-
-1. **Persistance** : les actions sont gelées (`freeze`) dans la table `actions`.
-2. **Récupération** : `thaw` retourne, pour chaque goblin, la dernière action jusqu'à un timestamp donné.
-3. **Historique** : les actions intermédiaires sont conservées (mode `all`) ou supprimées au fur et à mesure (mode `last`).
-4. **Nettoyage** : le `SoulSweeper` élimine périodiquement l'historique excédentaire.
+```
+Acteur ──► bus Xcraft ──► cryo.js ──► Cryo ──► SQLite (var/cryo/<db>.db)
+                             │
+                             └──► endpoints (googleQueue)
+```
 
 ### Table `actions`
 
-- `rowid` : clé primaire auto-incrémentée (un index explicite supplémentaire accélère les comptages par plages de `rowid`).
-- `timestamp` : horodatage ISO de l'action.
-- `goblin` : identifiant de l'acteur (ex : `myEntity-myEntity@1`).
+- `rowid` : clé primaire auto-incrémentée.
+- `timestamp` : horodatage de l'action.
+- `goblin` : identifiant de l'acteur (ex. `myEntity-myEntity@1`).
 - `action` : contenu JSON.
-- `version` : version de l'application au moment de la persistance.
+- `version` : version de l'application.
 - `type` : type d'action (`create`, `persist`, etc.).
-- `commitId` : identifiant de commit pour la synchronisation (`NULL` si non synchronisé).
+- `commitId` : identifiant de synchronisation (`NULL` si non synchronisé).
 
-Des index sont créés sur `(goblin, type)`, `(goblin) WHERE commitId IS NULL`, `(goblin, timestamp DESC)`, `timestamp`, `type`, `commitId` et `rowid`.
+Des index couvrent `(goblin, type)`, `goblin` (actions non commitées), `(goblin, timestamp DESC)`, `timestamp`, `type`, `commitId` et `rowid`.
 
 ### Cycle d'une commande
 
-Pour chaque commande, `cryo.js` :
+1. `cryo.js` appelle la méthode de l'instance `Cryo`.
+2. Le résultat est transmis aux endpoints actifs qui possèdent une méthode du même nom.
+3. L'événement `cryo.<commande>.<msgId>.finished` est envoyé avec le résultat.
+4. En cas d'exception, `cryo.<commande>.<msgId>.error` contient `code`, `message` et `stack`.
 
-1. appelle la méthode de l'instance `Cryo` ;
-2. transmet le résultat à chaque endpoint actif qui possède une méthode du même nom ;
-3. envoie `cryo.<commande>.<msgId>.finished` avec le résultat, ou `cryo.<commande>.<msgId>.error` (`code`, `message`, `stack`) en cas d'exception.
-
-Cas particulier de `freeze` : l'événement `finished` ne contient que `{action}` pour une action de type `persist`, et `undefined` sinon.
+Pour `freeze`, l'événement `finished` contient `{action, lastInsertRowid}` si l'action est un `persist`, et `undefined` sinon.
 
 ### Ouverture d'une base
 
-À la première utilisation d'une base (`_open`), Cryo :
+À la première utilisation, Cryo :
 
-- applique les PRAGMA (`case_sensitive_like`, `journal_mode`, et `synchronous = NORMAL` en mode WAL) ;
-- crée les tables et index nécessaires, selon la configuration ;
-- exécute les migrations de schéma (`PRAGMA user_version`, version courante : 12) ;
-- supprime les goblins obsolètes listés dans `migrations.cleanings` ;
-- instancie un `SoulSweeper` dédié.
+- applique les PRAGMA (`case_sensitive_like`, `journal_mode`, et `synchronous = NORMAL` en WAL) ;
+- crée les tables, index et triggers selon la configuration ;
+- migre le schéma (`user_version` courant : 12) ;
+- supprime les goblins listés dans `migrations.cleanings` ;
+- lance `ANALYZE` via `PRAGMA optimize` si le nombre d'index a changé ;
+- crée un `SoulSweeper` pour la base.
 
-### Fonctionnalités avancées
+### Recherche plein texte (FTS5)
 
-**Recherche plein texte (FTS5)** — Avec `enableFTS`, une table `lastPersistedActions` conserve la dernière action `persist` par goblin (les entités au statut `trashed` en sont retirées). La table virtuelle `fts_idx` indexe le champ `meta.index` de l'état. Des triggers SQL maintiennent ces tables et appellent les fonctions `onInsertLastAction`, `onUpdateLastAction` et `onDeleteLastAction`, qui publient des événements sur des topics enregistrés via `registerLastActionTriggers`. Pendant une transaction, ces notifications sont mises en attente puis envoyées après le `commit`. La liste `fts.list` permet de restreindre FTS à certaines bases.
+Avec `enableFTS`, la table `lastPersistedActions` conserve le dernier `persist` de chaque goblin. Une entité au statut `trashed` en est retirée. La table virtuelle `fts_idx` indexe `state.meta.index`.
 
-**Recherche vectorielle (VEC)** — Avec `enableVEC` (qui exige `enableFTS`), une table ordinaire `embeddings` stocke les vecteurs (`locale`, `scope`, `documentId`, `chunkId`, `chunk`, `embedding`). L'extension `sqlite-vector` est chargée, puis initialisée avec la dimension, le type (`FLOAT32` ou `INT8` selon `vecFunc`) et la distance `COSINE`. La table `embeddingsIndex` associe chaque document au `rowid` de son `persist` le plus récent, ce qui permet de détecter les embeddings obsolètes. Pour les bases persistantes (sans préfixe `.`), Cryo enregistre des triggers sur l'actorType `indexedContent` : chaque insertion ou mise à jour déclenche le topic `<worker-vec-embed>`, traité par un worker Piscina. À l'inverse, la suppression d'une entrée de `lastPersistedActions` supprime ses embeddings par trigger SQL. La liste `vec.list` restreint VEC à certaines bases.
+Des triggers SQL publient des notifications sur les topics enregistrés par type d'acteur (insertion, mise à jour, suppression). La donnée de l'événement est l'identifiant du goblin. Pendant une transaction, les notifications sont retenues jusqu'au `commit`. Elles sont désactivées pendant un bootstrap.
 
-**Transactions et verrous** — `begin`, `immediate` et `exclusive` acquièrent un mutex par base (`_syncLock`) ; `commit` et `rollback` le libèrent.
+### Recherche vectorielle
 
-**Middlewares** — Un middleware prend des lignes et retourne zéro à N lignes. Les middlewares sont chaînés et appliqués par `thaw` (utile pour migrer les modèles de données).
+`enableVEC` exige `enableFTS`. La table `embeddings` contient `locale`, `scope`, `documentId`, `chunkId` et `embedding` (BLOB). Le texte des morceaux n'y est pas stocké.
 
-**Synchronisation distribuée** — Les `commitId` tracent l'état de chaque action. Flux : `getDataForSync` → `prepareDataForSync` (marquage avec le commitId zéro `00000000-0000-0000-0000-000000000000`) → `updateActionsAfterSync` (commitId définitif du serveur). L'activation de `actionsSync.enable` dans la configuration de [xcraft-core-goblin] détermine si le `SoulSweeper` ne considère que les actions avec `commitId`.
-
-**Bootstrap** — `bootstrapActions` crée une base temporaire préfixée par un point, la remplit depuis un flux distant, la peuple (FTS/VEC) puis remplace la base principale. Les actions locales en attente sont préservées lorsque l'option `rename` est active.
-
-**Table temporelle** — Avec `enableTimetable`, une table `timetable` précalculée de 64 000 jours (depuis le 2000-01-01) est créée pour des analyses chronologiques.
-
-### Flux de traitement des embeddings
+L'état persisté fournit les vecteurs dans `meta.vectors`, sous la forme `{chunkId: "<vecteur en hexadécimal>"}`. La table `embeddingsIndex` associe chaque document au `rowid` du `persist` indexé, pour repérer les embeddings obsolètes.
 
 ```
-Action persist insérée (goblin de type indexedContent)
-    → Trigger SQL sur lastPersistedActions (onInsert / onUpdate)
-    → Notification sur le topic <worker-vec-embed>
-    → Souscription resp.events → Piscina.run({name: 'embed'})
-    → Worker : suppression puis insertion dans embeddings + embeddingsIndex
+persist d'un goblin « indexedContent »
+  → trigger sur lastPersistedActions
+  → topic <worker-vec-embed>
+  → worker Piscina « embed »
+  → remplacement dans embeddings et embeddingsIndex
 ```
+
+La sortie d'un document de `lastPersistedActions` supprime ses vecteurs par trigger.
+
+### Transactions et verrous
+
+`begin`, `immediate` et `exclusive` acquièrent un mutex par base. `commit` et `rollback` le libèrent. Toute transaction ouverte doit donc être terminée par l'une de ces deux commandes.
+
+### Synchronisation
+
+```
+Client                                   Serveur
+  │ getDataForSync → stagedActions, commitIds
+  │ prepareDataForSync (commitId zéro)      │
+  │ ─────────── envoi des actions ────────► │
+  │ ◄────────── serverCommitId ──────────── │
+  │ updateActionsAfterSync                  │
+```
+
+Le commitId zéro (`00000000-0000-0000-0000-000000000000`) marque les actions en transit.
+
+### Checkpoints
+
+Chaque base peut recevoir un acteur `<db>CryoCheckpoint` dont le `persist` sert de repère de synchronisation. Son dernier `persist` commité est inclus dans les `commitIds` envoyés par `getDataForSync`. Le nettoyage traite ces acteurs à part.
+
+### Bootstrap
+
+`bootstrapActions` remplit une base temporaire `.<db>` depuis un flux distant, construit les tables FTS/VEC et les index, puis remplace la base principale. La progression est publiée sur `cryo.bootstrapActions.progress` (`{pos, max}`).
+
+Avec `rename`, l'ancienne base est renommée en `.db.old` et ses actions locales en attente sont réinjectées. La base doit alors déjà être ouverte.
+
+### Gestion des erreurs
+
+- `freeze` n'est pas fatal : une erreur est journalisée et la méthode retourne `null`.
+- La plupart des méthodes ne font rien si SQLite n'est pas utilisable.
+- `bootstrapActions` supprime la base temporaire et relance l'exception en cas d'échec détecté.
+- `sweep` et `sweepByMaxCount` journalisent l'erreur d'une base et passent à la suivante.
+- Les streams propagent les erreurs à travers le `MessagePort`.
+
+### Limites connues
+
+- Les workers `populate`, `embed`, `refreshEmbeddings` et `bootstrap` journalisent leurs erreurs sans les propager. Un bootstrap incomplet peut donc remplacer la base principale.
+- `dump` crée une table à l'ancien schéma puis y copie `SELECT *`. Avec le schéma actuel, les colonnes sont décalées (`rowid` arrive dans `timestamp`, etc.).
+- `commit` ne libère pas le mutex si l'instruction `COMMIT` elle-même échoue.
+- `bootstrapActions` ne libère pas le mutex si l'ouverture de la base temporaire échoue.
+- `migrations.cleanings` vise aussi `lastPersistedActions` : sur une base sans FTS qui n'a pas cette table, la préparation de la requête échoue.
+- `actionsSync` doit exister dans la configuration de [xcraft-core-goblin], car `checkpointMod` est lu sans protection.
+- Avec `googleQueue` actif, un `freeze` qui retourne `null` provoque une erreur dans l'endpoint.
+
+### Performances
+
+- Les écritures et lectures massives passent par des threads séparés.
+- Un index explicite sur `rowid` sert d'index couvrant pour les comptages par plage.
+- Les lots de `ReadableSQL` s'adaptent à la taille des données.
+- `VACUUM` est lancé par un nettoyage qui supprime au moins 100 000 lignes. Cette opération peut être longue.
+- Les méthodes du `SoulSweeper` sont synchrones et potentiellement lentes.
 
 ## Exemples d'utilisation
 
-### Vérification et initialisation d'une base
+Les exemples s'exécutent dans une quête.
+
+### Persister dans une transaction
 
 ```javascript
-async cryoStuff() {
-  const cryo = this.quest.getAPI('cryo');
+const cryo = this.quest.getAPI('cryo');
+const db = 'myDatabase';
 
-  const result = await cryo.isEmpty({db: 'myDatabase'});
-  console.log(result); // {exists: true, empty: false}
-
-  const ok = await cryo.init({db: 'myDatabase'});
-}
-```
-
-### Persistance d'une action
-
-```javascript
-async freezeSomething() {
-  const cryo = this.quest.getAPI('cryo');
-
+await cryo.immediate({db});
+try {
   await cryo.freeze({
-    db: 'myDatabase',
+    db,
     action: {
       type: 'persist',
       payload: {
@@ -126,302 +168,289 @@ async freezeSomething() {
           id: 'myEntity@1',
           meta: {
             status: 'published',
-            index: 'contenu indexable pour FTS',
+            index: 'contenu recherchable',
             locale: 'fr',
-            vectors: {
-              chunk1: {
-                chunk: 'Premier morceau de texte',
-                embedding: 'deadbeef...', // hexadécimal
-              },
-            },
           },
         },
       },
     },
-    rules: {
-      goblin: 'myEntity-myEntity@1',
-      mode: 'last', // ne conserve que la dernière action
-    },
+    rules: {goblin: 'myEntity-myEntity@1', mode: 'last'},
   });
+  await cryo.commit({db});
+} catch (ex) {
+  await cryo.rollback({db});
+  throw ex;
 }
 ```
 
-### Récupération des actions
+### Relire les actions d'un type
 
 ```javascript
-async thawSomething() {
-  const cryo = this.quest.getAPI('cryo');
+const cryo = this.quest.getAPI('cryo');
 
-  // Les lignes arrivent par événements 'cryo.thawed.myDatabase'
-  const count = await cryo.thaw({
-    db: 'myDatabase',
-    timestamp: '2023-05-01T12:00:00.000Z',
-  });
-
-  // Récupération partielle par type
-  const partial = await cryo.thaw({
-    db: 'myDatabase',
-    timestamp: '2023-05-01T12:00:00.000Z',
-    type: 'myEntity',
-    length: 100,
-    offset: 0,
-  });
-}
+// Les lignes arrivent par les événements 'cryo.thawed.myDatabase'
+const count = await cryo.thaw({
+  db: 'myDatabase',
+  timestamp: new Date().toISOString(),
+  type: 'myEntity',
+  length: 100,
+  offset: 0,
+});
 ```
 
-### Utilisation des transactions
+### Réagir aux modifications
 
 ```javascript
-async withTransaction() {
-  const cryo = this.quest.getAPI('cryo');
+const cryo = this.quest.getAPI('cryo');
 
-  await cryo.immediate({db: 'myDatabase'});
-  try {
-    await cryo.freeze({
-      db: 'myDatabase',
-      action: {type: 'persist', payload: {/* ... */}},
-      rules: {goblin: 'myEntity-myEntity@1', mode: 'last'},
-    });
-    await cryo.commit({db: 'myDatabase'});
-  } catch (error) {
-    await cryo.rollback({db: 'myDatabase'});
-    throw error;
-  }
-}
+await cryo.registerLastActionTriggers({
+  actorType: 'myEntity',
+  onInsertTopic: '<my-entity-changed>',
+  onUpdateTopic: '<my-entity-changed>',
+});
 ```
 
-### Bootstrap depuis un flux distant
+### Nettoyer une base
 
 ```javascript
-async bootstrapDatabase(streamId, routingKey, count) {
-  const cryo = this.quest.getAPI('cryo');
+const cryo = this.quest.getAPI('cryo');
 
-  await cryo.bootstrapActions({
-    db: 'myDatabase',
-    streamId,
-    routingKey,
-    rename: true, // archive l'ancienne base en .old avant remplacement
-    count,        // nombre total d'actions, pour la progression
-  });
-}
+const changes = await cryo.sweep({
+  dbs: ['myDatabase'],
+  max: 5,
+  days: 15,
+  checkpoints: 50,
+});
+console.log(changes); // {myDatabase: 1234}
 ```
 
-### Nettoyage des données obsolètes
+### Mettre à jour les checkpoints
 
 ```javascript
-async cleanupDatabase() {
-  const cryo = this.quest.getAPI('cryo');
-
-  // Stratégie combinée : max 10 persists (défaut) + 1 persist au-delà de 30 jours (défaut)
-  const changes = await cryo.sweep({dbs: ['myDatabase']});
-  console.log(changes); // {myDatabase: 1234}
-
-  await cryo.sweep({dbs: ['myDatabase'], max: 5, days: 15});
-
-  // Ne garder que les 5 derniers persists par goblin
-  await cryo.sweepByMaxCount({dbs: ['myDatabase'], max: 5});
-}
+// Réservé aux utilisateurs de rang « admin »
+const checkpoints = new CryoCheckpoints(this);
+await checkpoints.checkpoints$tool();
 ```
 
-### Synchronisation distribuée
+### Écrire un middleware
 
 ```javascript
-async syncData() {
-  const cryo = this.quest.getAPI('cryo');
-
-  const {stagedActions, commitIds} = await cryo.getDataForSync({db: 'myDatabase'});
-
-  // Marquer les actions « en transit » avec le commitId zéro
-  await cryo.prepareDataForSync({
-    db: 'myDatabase',
-    rows: stagedActions.map((a) => a.rowid),
-    zero: true,
-  });
-
-  // Après confirmation du serveur
-  await cryo.updateActionsAfterSync({
-    db: 'myDatabase',
-    serverCommitId: 'abc123-def456-...',
-    rows: stagedActions.map((a) => a.rowid),
-  });
-}
-```
-
-### Récupération streamée de persists
-
-```javascript
-async syncPersists() {
-  const cryo = this.quest.getAPI('cryo');
-
-  const {xcraftStream, routingKey, count} = await cryo.getAllPersist({
-    db: 'myDatabase',
-  });
-
-  const range = await cryo.getPersistFromRange({
-    db: 'myDatabase',
-    fromCommitId: 'uuid-from',
-    toCommitId: 'uuid-to',
-    toInclusive: true,
-  });
-}
+// Chargé avec cryo.loadMiddleware({middlewarePath})
+module.exports = (rows) =>
+  rows.filter((row) => !row.goblin.startsWith('obsolete-'));
 ```
 
 ## Interactions avec d'autres modules
 
-- **[xcraft-core-book]** : fournit la classe `SQLite` dont `Cryo` hérite (ouverture, requêtes préparées, migrations).
-- **[xcraft-core-utils]** : mutex (`locks.getMutex`) et utilitaires JS.
-- **[xcraft-core-fs]** : copie, listing et suppression des fichiers de base.
-- **[xcraft-core-transport]** : `Streamer` pour la réception des flux lors du bootstrap.
-- **[xcraft-core-etc]** : chargement de la configuration de Cryo, de `xcraft` (`xcraftRoot`) et de `xcraft-core-goblin` (`actionsSync.enable`).
-- **[xcraft-core-goblin]** : les acteurs utilisent Cryo pour persister leur état via le bus.
-- **[xcraft-core-host]** : `appVersion`, `resourcesPath` et `getRoutingKey()`.
-- **[xcraft-core-log]** : journalisation du `SoulSweeper`.
-- **[xcraft-core-server]** : découvre `cryo.js` au démarrage et charge ses commandes sur le bus.
-- **`@google-cloud/pubsub`** : dépendance optionnelle (peer) pour l'endpoint `googleQueue`.
-- **`@sqliteai/sqlite-vector`**, **`piscina`**, **`gigawatts`**, **`safe-stable-stringify`** : extension vectorielle, workers, génération asynchrone et sérialisation stable des actions.
+- **[xcraft-core-book]** : classe `SQLite` héritée par `Cryo`.
+- **[xcraft-core-goblin]** : acteurs Elf, liste des bases Ripley et configuration `actionsSync`.
+- **[xcraft-core-stones]** : types de la shape des checkpoints.
+- **[xcraft-core-bus]** : chargement dynamique des modules de checkpoint.
+- **[xcraft-core-server]** : découverte et chargement des commandes.
+- **[xcraft-core-etc]** : configuration.
+- **[xcraft-core-host]** : version applicative, `resourcesPath` et clé de routage.
+- **[xcraft-core-transport]** : réception des flux avec `Streamer`.
+- **[xcraft-core-utils]** : mutex et manipulation de chaînes.
+- **[xcraft-core-fs]** : opérations sur les fichiers.
+- **[xcraft-core-log]** : journal du `SoulSweeper`.
+
+Les bibliothèques tierces principales sont `piscina`, `gigawatts`, `safe-stable-stringify`, `@sqliteai/sqlite-vector` et, en option, `@google-cloud/pubsub`.
 
 ## Configuration avancée
 
-| Option                       | Description                                                    | Type    | Valeur par défaut |
-| ---------------------------- | -------------------------------------------------------------- | ------- | ----------------- |
-| `journal`                    | Mode journal SQLite (`journal` ou `WAL`)                       | String  | `"WAL"`           |
-| `endpoints`                  | Endpoints à activer                                            | Array   | `[]`              |
-| `enableFTS`                  | Active la recherche plein texte                                | Boolean | `false`           |
-| `enableVEC`                  | Active la recherche vectorielle (nécessite `enableFTS`)        | Boolean | `false`           |
-| `fts.list`                   | Bases où activer FTS (toutes si vide)                          | Array   | `[]`              |
-| `vec.list`                   | Bases où activer VEC (toutes si vide)                          | Array   | `[]`              |
-| `vec.dimensions`             | Nombre de dimensions des embeddings                            | Number  | `4096`            |
-| `vec.vecFunc`                | Type de vecteur (`vec_f32` → FLOAT32, `vec_int8` → INT8)       | String  | `"vec_f32"`       |
-| `vec.defaultLocale`          | Locale par défaut pour le partitionnement des vecteurs         | String  | `"fr"`            |
-| `migrations.cleanings`       | Types de goblins à supprimer, par nom de base                  | Object  | `null`            |
-| `enableTimetable`            | Active la table `timetable`                                    | Boolean | `false`           |
-| `workers.streamPort.timeout` | Délai (ms) sans demande du lecteur avant destruction du writer | Number  | `120000`          |
-| `googleQueue.topic`          | Topic Pub/Sub de publication                                   | String  | `""`              |
-| `googleQueue.authFile`       | Fichier d'authentification Google, relatif à `resourcesPath`   | String  | `""`              |
-| `googleQueue.orderingPrefix` | Partie fixe de la clé d'ordonnancement                         | String  | `""`              |
+| Option                       | Description                     | Type    | Valeur par défaut |
+| ---------------------------- | ------------------------------- | ------- | ----------------- |
+| `journal`                    | Mode journal SQLite             | String  | `"WAL"`           |
+| `endpoints`                  | Endpoints à activer             | Array   | `[]`              |
+| `enableFTS`                  | Recherche plein texte           | Boolean | `false`           |
+| `enableVEC`                  | Recherche vectorielle           | Boolean | `false`           |
+| `fts.list`                   | Bases avec FTS (toutes si vide) | Array   | `[]`              |
+| `vec.list`                   | Bases avec VEC (toutes si vide) | Array   | `[]`              |
+| `vec.dimensions`             | Dimensions des embeddings       | Number  | `4096`            |
+| `vec.vecFunc`                | `vec_f32` ou `vec_int8`         | String  | `"vec_f32"`       |
+| `vec.defaultLocale`          | Locale par défaut des vecteurs  | String  | `"fr"`            |
+| `migrations.cleanings`       | Types à supprimer, par base     | Object  | `null`            |
+| `enableTimetable`            | Table `timetable`               | Boolean | `false`           |
+| `workers.streamPort.timeout` | Silence maximal du lecteur (ms) | Number  | `120000`          |
+| `googleQueue.topic`          | Topic Pub/Sub                   | String  | `""`              |
+| `googleQueue.authFile`       | Fichier d'authentification      | String  | `""`              |
+| `googleQueue.orderingPrefix` | Clé d'ordonnancement            | String  | `""`              |
+
+La table `timetable` contient 64 000 jours à partir du 2000-01-01.
 
 ### Variables d'environnement
 
-| Variable                         | Description                                                                  | Exemple                               | Valeur par défaut |
-| -------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------- | ----------------- |
-| `GOOGLE_APPLICATION_CREDENTIALS` | Fichier d'authentification Google Cloud, défini par l'endpoint `googleQueue` | `/app/resources/gcp-credentials.json` | —                 |
+| Variable                         | Description                          | Exemple                   | Valeur par défaut |
+| -------------------------------- | ------------------------------------ | ------------------------- | ----------------- |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Définie par l'endpoint `googleQueue` | `/app/resources/gcp.json` | —                 |
 
 ## Détails des sources
 
-### `cryo.js` — Point d'entrée et commandes
+### `cryo.js`
 
-Façade entre le bus Xcraft et la classe `Cryo`. Au chargement, il instancie les endpoints présents dans `lib/endpoints` et listés dans `endpoints`. Toutes les méthodes publiques (hors constructeur et noms préfixés par `_`) de `Cryo.prototype` deviennent des handlers de commandes, y compris `dispose`. Les commandes déclarées dans `rc` sont toutes `parallel`. Les entrées `close` et `timestamp` de `rc` correspondent à des méthodes héritées de `SQLite` : aucun handler n'est généré pour elles par ce mécanisme.
+Instancie les endpoints de `lib/endpoints` listés dans la configuration. Il génère un handler pour chaque méthode de `Cryo.prototype` dont le nom ne commence pas par `_`. Les commandes déclarées sont toutes parallèles.
 
-La fonction `dispose` exportée appelle `cryo.dispose()`.
+Les entrées `close` et `timestamp` sont déclarées, mais ces méthodes héritées de `SQLite` ne reçoivent pas de handler par ce mécanisme. La fonction `dispose` exportée ferme l'instance.
 
-### `lib/cryo.js` — Classe `Cryo`
+### `cryoCheckpoints.js` et `lib/cryoCheckpoints.js`
 
-#### Initialisation
+`CryoCheckpoints` est un acteur singleton (`Elf.Alone`) sans état persistant, sans quête `boot` ni `init`. Il ne publie et ne souscrit aucun événement explicitement.
 
-Le constructeur détermine le répertoire (`<xcraftRoot>/var/cryo` par défaut), la version applicative (`xcraft-core-host`, ou `unknown`) et prépare les DDL et requêtes selon la configuration. `watt.wrapAll(this)` rend les générateurs utilisables de façon asynchrone.
-
-La migration de schéma est incrémentale jusqu'à `user_version = 12` : ajout des colonnes `version`, `type`, `commitId` ; suppression des colonnes `hash`, `source`, `uuid`, de la table `blobs`, des anciens triggers et index ; création de l'index explicite sur `rowid`.
-
-#### Workers Piscina
-
-- **`_piscina(db)`** : un pool par base (1 thread, inactivité 1 s) pour `populate`, `embed`, `refreshEmbeddings` et `bootstrap`.
-- **`_piscinaSync`** : pool partagé (0 à N threads, inactivité 30 s) pour `getAllPersist` et `getPersistFromRange`.
+Pour chaque base Ripley, il crée un feed, instancie le checkpoint `<nom>CryoCheckpoint@main`, puis appelle `upsert`. Une base dont l'acteur n'est pas chargé est ignorée avec un avertissement.
 
 #### Méthodes publiques
 
-- **`freeze(resp, msg)`** — Persiste une action (`db`, `action`, `rules: {goblin, mode}`, `raw`). Les modes supportés sont `all` et `last` (avec `commitId`, supprime l'historique antérieur). Pour un `persist` sans `commitId`, si l'état est identique au dernier persist, les actions intermédiaires sont annulées (`revert`) et rien n'est ajouté. Une action `raw` est ignorée si la dernière action du goblin n'est pas un `persist`. En cas d'erreur, retourne `null` (non fatal).
-- **`thaw(resp, msg)`** — Envoie sur `cryo.thawed.<db>` la dernière action par goblin jusqu'à `timestamp`, après application des middlewares. Pagination via `type`, `length`, `offset`. Retourne le nombre de lignes lues.
-- **`frozen(resp, msg)`** — Nombre d'actions et timestamp, avec filtre optionnel par `type`.
-- **`isEmpty(resp, msg)`** — Retourne `{exists, empty}`.
-- **`init(resp, msg)`** — Ouvre la base ; si VEC est actif, lance une seule fois en arrière-plan le rafraîchissement des embeddings.
-- **`begin(resp, msg)`** / **`immediate(resp, msg)`** / **`exclusive(resp, msg)`** — Démarrent une transaction après acquisition du mutex de la base.
-- **`commit(resp, msg)`** — Valide, envoie les notifications en attente puis libère le mutex.
-- **`rollback(resp, msg)`** — Annule et libère le mutex.
-- **`restore(resp, msg)`** — Copie `dbSrc` vers `dbDst` (ou vers une base branchée si identiques) puis supprime les actions postérieures à `timestamp`.
-- **`branch(resp, msg)`** — Renomme la base avec un suffixe horodaté.
-- **`getBranchedDbName(db)`** — Retourne le nom de base horodaté.
-- **`dump(resp, msg)`** — Copie les dernières actions par goblin jusqu'à un timestamp vers une base externe (`ATTACH DATABASE`). La table de destination utilise un schéma historique.
-- **`registerLastActionTriggers(resp, msg)`** / **`unregisterLastActionTriggers(resp, msg)`** — Gèrent les topics (`onInsertTopic`, `onUpdateTopic`, `onDeleteTopic`) par actorType. Nécessitent `enableFTS`.
-- **`actions(resp, msg)`** — Envoie sur `cryo.actions.<db>` les `{timestamp, goblin}` d'une plage `from`–`to`.
-- **`getEntityTypeCount(resp, msg)`** — Retourne `[{type, count}]`.
-- **`branches(resp)`** — Liste les bases et leurs branches : `{[db]: {branches: [timestamp]}}`.
-- **`isAlreadyCreated(resp, msg)`** — `true` si le goblin a un `persist`, ou plus d'une action `create`.
-- **`hasGoblin(resp, msg)`** — Présence d'au moins une action pour le goblin.
-- **`loadMiddleware(resp, msg)`** — Charge un middleware (`middlewarePath`) et l'ajoute à la chaîne, une seule fois.
-- **`getDataForSync(resp, msg)`** — Retourne `{stagedActions, commitIds}` (commitIds : dernier, 10ᵉ, 100ᵉ, 200ᵉ, 1000ᵉ).
-- **`prepareDataForSync(resp, msg)`** — Marque des lignes (`rows`) avec le commitId zéro (si `zero`) ou `NULL`.
-- **`updateActionsAfterSync(resp, msg)`** — Applique `serverCommitId` aux lignes confirmées.
-- **`getAllStagedActions(resp, msg)`** / **`getZeroActions(resp, msg)`** — Actions en attente / marquées avec le commitId zéro.
-- **`countPersistsFrom(resp, msg)`** / **`countNewPersistsFrom(resp, msg)`** — Comptage des persists (total ou depuis un `commitId`).
-- **`hasCommitId(resp, msg)`** / **`getLastCommitId(resp, msg)`** / **`getSomeCommitIds(resp, msg)`** — Négociation de synchronisation.
-- **`getPersistFromRange(resp, msg)`** — Retourne `{xcraftStream, routingKey}`, alimenté par le worker `retrieve`.
-- **`getAllPersist(resp, msg)`** — Retourne `{xcraftStream, routingKey, count}` (ou `{count}` si aucun persist).
-- **`bootstrapActions(resp, msg, next)`** — Générateur watt : reçoit un flux (`streamId`, `routingKey`) vers une base `.<db>`, émet `cryo.bootstrapActions.progress` (`{pos, max}`), réinjecte les actions locales en attente, peuple FTS/VEC, puis remplace la base. Nettoie la base temporaire en cas d'erreur.
-- **`getActionsByIds(resp, msg)`** — Dernier persist des goblins donnés.
-- **`hasActions(resp, msg)`** — Vérifie que tous les goblins donnés ont un persist.
-- **`revert(resp, msg)`** — Supprime les actions non commitées après le dernier persist d'un goblin.
-- **`sweep(resp, msg)`** — Exécute `sweepForDays(days=30, max=10)` sur `dbs` (ou toutes les bases). Retourne `{[db]: changes}`.
-- **`sweepByMaxCount(resp, msg)`** — Exécute `sweepByCount(max)` sur `dbs` (ou toutes).
-- **`refreshEmbeddings(resp, msg)`** — Rafraîchit les embeddings des bases VEC.
-- **`usable()`** / **`getLocation()`** — Disponibilité de SQLite / répertoire de stockage.
-- **`dispose()`** — Ferme les pools, désabonne les embeddings, lance `PRAGMA optimize` puis `super.dispose()`.
+- **`checkpoints$tool()`** — Met à jour tous les checkpoints et retourne `'done'`. Lève `Forbidden` si l'utilisateur n'est pas `admin`.
+- **`$tool(tool)`** — Point d'entrée d'outil ; retourne un objet vide.
 
-### `lib/soulSweeper.js` — Nettoyage des actions
+### `lib/cryoCheckpoint.js`
 
-Instancié par base ; le paramètre `withCommits` (déduit de `actionsSync.enable`) limite le nettoyage aux persists ayant un `commitId`.
+Génère dynamiquement la classe `<db>CryoCheckpoint` (Elf) et sa logique (`Elf.Archetype`), persistée dans la base `<db>`.
 
-- **`sweepByCount(count=4, dryrun=true)`** — Conserve les `count` derniers persists par goblin (1 à 100, erreur sinon) et les actions intermédiaires entre eux. Exécute `ANALYZE` avant et `VACUUM` après si au moins 100 000 lignes sont supprimées.
-- **`sweepByDatetime(datetime=now, dryrun=true)`** — Supprime l'historique antérieur à `datetime`, en conservant le persist le plus récent avant cette date et tout ce qui suit.
-- **`sweepForDays(days=30, max=10, dryrun=true)`** — Enchaîne `sweepByCount(max)` puis `sweepByDatetime(now - days)` et retourne le cumul.
+#### État et modèle de données
 
-Avec `dryrun=true`, seul le nombre de lignes concernées est calculé.
+La shape `CryoCheckpointShape` comporte :
 
-### `lib/streamSQL.js` — Streaming SQL
+- `id` (string) : identifiant de l'acteur ;
+- `generation` (number) : compteur de mises à jour.
 
-- **`ReadableSQL`** — Lit un itérateur de requête par lots de 64 lignes sérialisés en JSON ; supporte une fonction `wait` et `abort()`.
-- **`WritableSQL`** — Insère les lignes en masse ; ouvre une transaction à la construction, la valide et en rouvre une tous les `step` chunks (défaut 1024), et accepte un callback de progression.
+#### Cycle de vie
 
-### `lib/streamPort.js` — Streaming par `MessagePort`
+1. `load` charge le module sur le bus pour une base donnée.
+2. `create` initialise `id` et persiste.
+3. Chaque `upsert` incrémente `generation` et persiste.
+4. `delete` ne fait aucun traitement particulier.
 
-- **`MessagePortWritable`** — Envoie les chunks selon la demande du lecteur (contre-pression), tente le transfert zero-copy puis la copie. Un watchdog (vérification toutes les 10 s) détruit le stream avec `WriterTimeoutError` si le lecteur est silencieux plus de `workers.streamPort.timeout` ms.
-- **`MessagePortReadable`** — Reçoit les chunks, envoie une demande à chaque lecture et propage les erreurs transmises par le writer.
+Aucun événement n'est publié ou souscrit explicitement.
 
-### `lib/index.js` — Instance singleton
+#### Méthodes publiques
+
+- **`create(id, desktopId)`** — Crée l'acteur et retourne l'instance.
+- **`upsert()`** — Initialise `generation` à 0 si nécessaire, l'incrémente et persiste.
+- **`delete()`** — Destructeur vide.
+
+#### Fonctions exportées
+
+- **`toCheckpointName(db, isClass=false)`** — Nom nettoyé de la base, suivi de `CryoCheckpoint`.
+- **`load(resp, db)`** — Charge l'acteur de la base sur le bus.
+- **`xcraftCommands(db)`** — Construit les commandes de l'acteur.
+
+### `lib/cryo.js`
+
+Le constructeur `Cryo(cryoConfig, appVersion=null, location=null)` utilise par défaut `<xcraftRoot>/var/cryo` et la version fournie par [xcraft-core-host], ou `unknown`.
+
+Deux types de pools existent : un par base avec un seul thread pour l'écriture, et un pool partagé pour la lecture.
+
+Les méthodes de commande ont la signature `(resp, msg)` ; les paramètres ci-dessous sont les champs de `msg.data`.
+
+#### Méthodes publiques : persistance et lecture
+
+- **`freeze(db, action, rules, raw=false)`** — Ajoute une action. `rules` vaut `{goblin, mode}`, avec `mode` égal à `all` ou `last`. En mode `last` avec `commitId`, l'historique antérieur du goblin est supprimé. Un `persist` sans `commitId` identique au précédent annule les actions en attente sans rien ajouter. Une action `raw` de type `persist` est ignorée si la dernière action n'est pas un `persist`.
+- **`thaw(db, timestamp, type, length, offset)`** — Émet sur `cryo.thawed.<db>` la dernière action de chaque goblin, après middlewares. La pagination exige `type` et `length`. Retourne le nombre de lignes lues.
+- **`frozen(db, timestamp, type)`** — Retourne `{count, timestamp}`.
+- **`actions(db, from, to)`** — Émet `{timestamp, goblin}` sur `cryo.actions.<db>`.
+- **`getEntityTypeCount(db)`** — Retourne `[{type, count}]`.
+- **`isEmpty(db)`** — Retourne `{exists, empty}`.
+- **`hasGoblin(db, goblin)`** — Retourne `{exist: 1}` ou `undefined`.
+- **`isAlreadyCreated(db, goblin)`** — Vrai si un `persist` ou au moins deux `create` existent.
+- **`getActionsByIds(db, goblinIds)`** — Dernier `persist` des goblins donnés.
+- **`hasActions(db, goblinIds)`** — Vrai si chacun a un `persist`.
+
+#### Méthodes publiques : bases et transactions
+
+- **`init(db)`** — Ouvre la base et rafraîchit une fois les embeddings en arrière-plan.
+- **`begin(db)`**, **`immediate(db)`**, **`exclusive(db)`** — Démarrent une transaction.
+- **`commit(db)`** — Valide puis envoie les notifications retenues.
+- **`rollback(db)`** — Annule la transaction.
+- **`restore(dbSrc, dbDst, timestamp)`** — Copie la base et supprime les actions postérieures à `timestamp`. Si les deux noms sont identiques, une branche de sauvegarde est créée avant la troncature.
+- **`branch(db)`** — Renomme la base avec un suffixe horodaté.
+- **`getBranchedDbName(db)`** — Construit ce nom (usage interne).
+- **`branches()`** — Retourne `{[db]: {branches: [...]}}`.
+- **`dump(dbName, dbDst, timestamp)`** — Exporte vers une autre base (voir les limites connues).
+- **`getLocation()`** — Répertoire des bases.
+- **`usable()`** — Disponibilité de SQLite.
+- **`sync()`** — Sans effet actuellement.
+- **`dispose()`** — Ferme les pools, se désabonne, optimise et ferme les bases.
+
+#### Méthodes publiques : synchronisation
+
+- **`getDataForSync(db)`** — Retourne `{stagedActions, commitIds}`.
+- **`prepareDataForSync(db, rows, zero)`** — Affecte le commitId zéro, ou `NULL`, aux `rowid` donnés.
+- **`updateActionsAfterSync(db, serverCommitId, rows)`** — Affecte le commitId du serveur.
+- **`getAllStagedActions(db)`** — Actions non commitées précédant un `persist`.
+- **`getZeroActions(db)`** — Actions hors `persist` au commitId zéro.
+- **`revert(db, goblin)`** — Supprime les actions non commitées après le dernier `persist`.
+- **`countPersistsFrom(db)`** — Nombre total de `persist`.
+- **`countNewPersistsFrom(db, commitId)`** — Nombre de `persist` après ce commit.
+- **`hasCommitId(db, commitId)`** — Booléen.
+- **`getLastCommitId(db)`** — `{commitId}` du dernier `persist` commité, hors commitId zéro.
+- **`getSomeCommitIds(db)`** — Échantillon de commitIds à des positions dérivées de `checkpointMod` (par exemple 1000, 100, 10 et 1), plus le dernier checkpoint.
+- **`getPersistFromRange(db, fromCommitId, toCommitId, toInclusive)`** — Retourne `{xcraftStream, routingKey}`.
+- **`getAllPersist(db)`** — Retourne `{xcraftStream, routingKey, count}`, ou `{count: 0}`.
+- **`bootstrapActions(db, streamId, routingKey, rename, count)`** — Reconstruit la base depuis un flux.
+
+#### Méthodes publiques : extensions et maintenance
+
+- **`registerLastActionTriggers(actorType, onInsertTopic, onUpdateTopic, onDeleteTopic)`** — Enregistre des topics. Exige `enableFTS`.
+- **`unregisterLastActionTriggers(...)`** — Retire ces topics.
+- **`loadMiddleware(middlewarePath)`** — Charge un middleware, sauf si le fichier est déjà en cache. Le dernier ajouté s'exécute en premier.
+- **`sweep(dbs, max=10, days=30, checkpoints=100)`** — Nettoie les checkpoints puis les autres actions. Retourne `{[db]: changes}`.
+- **`sweepByMaxCount(dbs, max)`** — Conserve `max` `persist` par goblin.
+- **`refreshEmbeddings(dbs)`** — Sans `dbs`, traite les bases vectorielles déjà ouvertes.
+
+La méthode interne `_setIndices(db, indices, type)` déclare des index JSON sur les champs d'état. Ils sont créés à l'ouverture d'une base avec FTS.
+
+### `lib/soulSweeper.js`
+
+`SoulSweeper(sqlite, name, withCommits=true)`. Si `withCommits` est vrai, seuls les `persist` commités servent au nettoyage par nombre et par date. Le checkpoint de la base est exclu de ces deux stratégies. Toutes les méthodes sont en simulation (`dryrun=true`) par défaut.
+
+- **`sweepByCount(count=4, dryrun=true)`** — Conserve les `count` derniers `persist` (1 à 100) et les actions intermédiaires.
+- **`sweepByDatetime(datetime=now, dryrun=true)`** — Purge l'historique ancien, en gardant le dernier `persist` antérieur à la date et la suite.
+- **`sweepForDays(days=30, max=10, dryrun=true)`** — Combine les deux stratégies.
+- **`sweepCheckpoints(limit, dryrun=true)`** — Pour le checkpoint, supprime les actions hors `persist` et les `persist` commités au-delà des `limit` derniers. `limit` est un entier d'au moins 1.
+
+### `lib/streamSQL.js`
+
+- **`ReadableSQL(stmt, params, wait=null)`** — Lit par lots JSON, 64 lignes au départ. Le lot est divisé par deux au-delà de 128 000 octets et doublé sous 32 000. `abort()` interrompt la lecture.
+- **`WritableSQL(insertStmt, beginStmt, commitStmt, wait, step=1024, progressCb)`** — Insère les lots et renouvelle la transaction tous les `step` chunks.
+
+### `lib/streamPort.js`
+
+- **`MessagePortWritable`** — Envoie à la demande du lecteur, par transfert si possible, sinon par copie. Un contrôle toutes les 10 s détruit le stream (`WriterTimeoutError`) après un silence trop long.
+- **`MessagePortReadable`** — Demande les chunks et propage les erreurs.
+
+### `lib/index.js`
 
 Exporte l'instance unique de `Cryo`.
 
-### `lib/endpoints/googleQueue.js` — Google Pub/Sub
+### `lib/endpoints/googleQueue.js`
 
-Activé en ajoutant `googleQueue` à `endpoints`. Définit `GOOGLE_APPLICATION_CREDENTIALS` à partir de `resourcesPath` et `authFile`.
+Définit `GOOGLE_APPLICATION_CREDENTIALS` à partir de `resourcesPath` et `authFile`. Sa méthode `freeze` publie le résultat avec ordonnancement des messages et les attributs `origin`, `publish_timestamp`, `timestamp`, `goblin` et `version` disponibles. Les erreurs de publication sont journalisées.
 
-- **`freeze(resp, msg, results)`** — Publie le résultat avec les attributs `origin`, `publish_timestamp`, et (si présents) `timestamp`, `goblin`, `version`, avec ordonnancement des messages. Une erreur de publication est journalisée sans interrompre le flux.
+### `lib/sqlite-vector/loader.js`
 
-### `lib/sqlite-vector/loader.js` — Extension vectorielle
-
-- **`getLoadablePath()`** — Chemin de l'extension native (gère `app.asar.unpacked` pour Electron).
+- **`getLoadablePath()`** — Chemin de l'extension, compatible avec `app.asar.unpacked`.
 - **`load(db)`** — Charge l'extension.
-- **`initialize(db, {dimensions, vecFunc})`** — Appelle `vector_init` sur `embeddings.embedding` (type `INT8` si `vec_int8`, sinon `FLOAT32`, distance `COSINE`).
+- **`initialize(db, {dimensions, vecFunc})`** — Configure la colonne en distance cosinus, type `INT8` pour `vec_int8`, sinon `FLOAT32`.
 
-### `lib/workers/insert.js` — Worker d'écriture
+### `lib/workers/insert.js`
 
-- **`populate(...)`** — Peuple `fts_idx` et, si VEC est actif, `embeddings` et `embeddingsIndex`, puis crée les index et lance `ANALYZE`.
-- **`embed(...)`** — Remplace les embeddings d'un document dans une transaction `IMMEDIATE`.
-- **`refreshEmbeddings(...)`** — Supprime et réinsère les embeddings dont l'entrée de `embeddingsIndex` ne correspond plus au dernier persist.
-- **`bootstrap({port, location, db})`** — Reçoit les lignes via `MessagePortReadable` et les insère avec `WritableSQL` (pas de 64).
+- **`populate`** — Remplit FTS et VEC, crée les index et lance `ANALYZE`.
+- **`embed`** — Remplace les vecteurs d'un document dans une transaction.
+- **`refreshEmbeddings`** — Réindexe les documents obsolètes.
+- **`bootstrap`** — Insère les lignes reçues, par pas de 64 chunks.
 
-Les erreurs sont journalisées sur la console et les connexions SQLite sont toujours libérées.
+### `lib/workers/retrieve.js`
 
-### `lib/workers/retrieve.js` — Worker de lecture
+Ouvre la base en lecture seule.
 
-Ouvre la base en lecture seule et envoie les résultats via `ReadableSQL` et `MessagePortWritable`.
-
-- **`getAllPersist(...)`** — Dernier persist avec `commitId` non nul par goblin.
-- **`getPersistFromRange(...)`** — Sans `fromCommitId`, derniers persists jusqu'à `toCommitId` ; sinon derniers persists de la plage, avec ou sans le `toCommitId` selon `toInclusive`.
+- **`getAllPersist`** — Dernier `persist` commité de chaque goblin.
+- **`getPersistFromRange`** — Sans `fromCommitId`, derniers `persist` jusqu'à `toCommitId`. Sinon, derniers `persist` de l'intervalle, avec `toCommitId` inclus selon `toInclusive`. Le commit de départ est exclu.
 
 ### Tests
 
-- **`test/soulSweeper.spec.js`** — Un bloc d'intégration désactivé (`describe.skip`, base réelle `cms.db`) et des tests unitaires sur base mémoire : conservation des `count` derniers persists, préservation des actions intermédiaires, effet de `withCommits`, bornes de `count`, base vide, goblin sous le seuil.
-- **`test/vector.spec.js`** — Vérifie que `embeddings` est une table ordinaire, la recherche par distance cosinus (`vector_full_scan`), le filtrage par `locale` et `scope`, et la suppression des embeddings d'un document.
+- **`test/soulSweeper.spec.js`** — Tests unitaires des stratégies de nettoyage, checkpoints compris. Les tests sur base réelle sont désactivés.
+- **`test/vector.spec.js`** — Schéma de `embeddings`, recherche par distance, filtres et suppression.
 
 ## Licence
 
@@ -430,13 +459,15 @@ Ce module est distribué sous [licence MIT](./LICENSE).
 ---
 
 [xcraft-core-book]: https://github.com/Xcraft-Inc/xcraft-core-book
-[xcraft-core-utils]: https://github.com/Xcraft-Inc/xcraft-core-utils
-[xcraft-core-fs]: https://github.com/Xcraft-Inc/xcraft-core-fs
-[xcraft-core-transport]: https://github.com/Xcraft-Inc/xcraft-core-transport
+[xcraft-core-bus]: https://github.com/Xcraft-Inc/xcraft-core-bus
 [xcraft-core-etc]: https://github.com/Xcraft-Inc/xcraft-core-etc
+[xcraft-core-fs]: https://github.com/Xcraft-Inc/xcraft-core-fs
 [xcraft-core-goblin]: https://github.com/Xcraft-Inc/xcraft-core-goblin
 [xcraft-core-host]: https://github.com/Xcraft-Inc/xcraft-core-host
 [xcraft-core-log]: https://github.com/Xcraft-Inc/xcraft-core-log
 [xcraft-core-server]: https://github.com/Xcraft-Inc/xcraft-core-server
+[xcraft-core-stones]: https://github.com/Xcraft-Inc/xcraft-core-stones
+[xcraft-core-transport]: https://github.com/Xcraft-Inc/xcraft-core-transport
+[xcraft-core-utils]: https://github.com/Xcraft-Inc/xcraft-core-utils
 
 _Ce contenu a été généré par IA_
